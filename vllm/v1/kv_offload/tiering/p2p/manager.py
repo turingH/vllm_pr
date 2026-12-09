@@ -724,10 +724,29 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             len(block_ids),
             session.ready,
         )
+        # Scrub before the peer can write: the chunks come from the primary
+        # tier's free list and still hold a previous tenant's bytes. A peer
+        # that reports success without (fully) writing would otherwise get
+        # those bytes published under the new content hash.
+        self._scrub_chunks(block_ids)
         session.request_blocks(job_id, kv_request_id, keys, block_ids)
         request = self._fetching.get(job_metadata.req_context.req_id)
         if request is not None and not source.do_probe:
             request.pd_fetch_submitted = True
+
+    def _scrub_chunks(self, chunk_ids: Sequence[int]) -> None:
+        """Zero the given primary-tier chunks (destination of a peer fetch).
+
+        The chunks were allocated for this job (see `materialize()` above) and
+        are write-pending, not yet visible to lookups or loads, so nothing
+        reads them concurrently.
+        """
+        size = self.block_size_bytes
+        flat = self._primary_kv_view.cast("B")  # zero-copy 1-D byte view
+        zeros = bytes(size)
+        for chunk_id in chunk_ids:
+            offset = int(chunk_id) * size
+            flat[offset : offset + size] = zeros
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
