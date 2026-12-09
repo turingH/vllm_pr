@@ -178,6 +178,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._failed_serve_ctxs = []
     mgr._retained = {}
     mgr._retained_force_released = 0
+    mgr._primary_kv_view = memoryview(np.zeros((16, 8), dtype=np.uint8))
     return mgr
 
 
@@ -696,6 +697,37 @@ class TestSubmitLoad:
         fresh = _req_context(kv_params=params, req_id="fresh")
         mgr.on_new_request(fresh)
         assert mgr.lookup(OffloadKey(b"prompt"), fresh) is LookupResult.HIT
+
+    def test_destination_chunks_scrubbed_before_fetch(self):
+        """Chunks a peer is about to fill are zeroed first, so a peer that
+        reports success without writing cannot publish a previous tenant's
+        bytes (the recycled chunk's contents) under the new content hash.
+        Only the target chunks are touched."""
+        mgr = _make_manager()
+        rows = np.asarray(mgr._primary_kv_view)
+        rows[:] = 0xAB  # stale bytes from a "previous tenant"
+        seen_at_fetch: list[bytes] = []
+
+        class _Session(_FakeSession):
+            def request_blocks(self, job_id, kv_request_id, keys, block_ids):
+                # Peer may write from here on; scrub must already be done.
+                seen_at_fetch.extend(rows[int(b)].tobytes() for b in block_ids)
+                super().request_blocks(job_id, kv_request_id, keys, block_ids)
+
+        peer_id = "10.0.0.1:8000"
+        mgr._sessions[peer_id] = _Session(peer_id=peer_id, connected=True)
+        mgr.submit_load(
+            _job_metadata(
+                job_id=1,
+                keys=[OffloadKey(b"k1"), OffloadKey(b"k2")],
+                chunk_ids=[5, 6],
+                kv_params=_remote_prefiller_kv_params(kv_request_id="req-1"),
+            )
+        )
+
+        assert seen_at_fetch == [bytes(8), bytes(8)]
+        assert not rows[5].any() and not rows[6].any()
+        assert (rows[[0, 4, 7, 15]] == 0xAB).all()
 
     def test_missing_consumer_flag_fails(self):
         """Peer fields present but neither do_remote_prefill nor

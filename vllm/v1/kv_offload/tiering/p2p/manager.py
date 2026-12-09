@@ -14,6 +14,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import numpy as np
 from typing_extensions import override
 
 import vllm.envs as envs
@@ -724,10 +725,26 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             len(block_ids),
             session.ready,
         )
+        # Scrub before the peer can write: the chunks come from the primary
+        # tier's free list and still hold a previous tenant's bytes. A peer
+        # that reports success without (fully) writing would otherwise get
+        # those bytes published under the new content hash.
+        self._scrub_chunks(block_ids)
         session.request_blocks(job_id, kv_request_id, keys, block_ids)
         request = self._fetching.get(job_metadata.req_context.req_id)
         if request is not None and not source.do_probe:
             request.pd_fetch_submitted = True
+
+    def _scrub_chunks(self, chunk_ids: Sequence[int]) -> None:
+        """Zero the given primary-tier chunks (destination of a peer fetch).
+
+        The chunks are write-pending (allocated by `prepare_store`, not yet
+        visible to lookups or loads), so nothing reads them concurrently.
+        """
+        if len(chunk_ids) == 0:
+            return
+        rows = np.asarray(self._primary_kv_view)  # zero-copy view
+        rows[np.asarray(chunk_ids, dtype=np.intp)] = 0
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
